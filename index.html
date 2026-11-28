@@ -2364,7 +2364,7 @@ async function submitLegacyKey() {
     try { localStorage.removeItem(TOKEN_KEY); } catch (e) {}
     account = state.account || null;
     writeAccount(account);
-    daysMap = {}; backlog = []; ideas = []; quotes = []; manifesto = []; checkins = {};
+    daysMap = {}; backlog = []; ideas = []; quotes = []; manifesto = []; checkins = {}; synced = null;
     document.getElementById('authKey').value = '';
     hideAuthGate();
     applyBoardOwnership();
@@ -2452,7 +2452,7 @@ function signInWith(data) {
   try { localStorage.removeItem(LEGACY_KEY); } catch (e) {}
   writeAccount(account);
   // Whatever the last account left in memory is not this one's.
-  daysMap = {}; backlog = []; ideas = []; quotes = []; manifesto = []; checkins = {};
+  daysMap = {}; backlog = []; ideas = []; quotes = []; manifesto = []; checkins = {}; synced = null;
   document.getElementById('authPassword').value = '';
   document.getElementById('authInvite').value = '';
   hideAuthGate();
@@ -2467,7 +2467,7 @@ function signOut() {
   clearToken();
   account = null;
   writeAccount(null);
-  daysMap = {}; backlog = []; ideas = []; quotes = []; manifesto = []; checkins = {};
+  daysMap = {}; backlog = []; ideas = []; quotes = []; manifesto = []; checkins = {}; synced = null;
   currentDate = todayStr();
   renderAll();
   renderAccount();
@@ -3884,11 +3884,17 @@ function readCache() {
 // `dirty` means this copy holds edits the server hasn't accepted yet. A phone kills a
 // backgrounded tab mid-save all the time, so the next load has to be able to tell
 // "older than the server" from "newer than the server, just never sent".
+// `synced` is the last copy the server gave this browser. It's what a save is worked out
+// against: only the difference between it and what's on screen gets sent.
 function writeCache(dirty) {
   try {
-    localStorage.setItem(cacheKey(), JSON.stringify({ days: daysMap, backlog, ideas, quotes, manifesto, checkins, dirty: !!dirty }));
+    localStorage.setItem(cacheKey(), JSON.stringify({ ...snapshot(), synced, v: 2, dirty: !!dirty }));
   } catch (e) {}
 }
+function snapshot() {
+  return { days: daysMap, backlog, ideas, quotes, manifesto, checkins };
+}
+const cloneState = (v) => JSON.parse(JSON.stringify(v));
 
 let daysMap = {};
 let ideas = [];
@@ -3896,6 +3902,7 @@ let quotes = [];
 let manifesto = [];
 let checkins = {};                 // date -> { stress: 0..3 }
 let backlog = [];
+let synced = null;                 // the last copy the server gave this browser
 let currentDate = todayStr();
 let stripStart = addDaysToStr(currentDate, -2);
 
@@ -3921,6 +3928,30 @@ function mk(text, category) {
 }
 
 // ---------- SAVE ----------
+// A save sends what changed since the last copy the server gave this browser, not the
+// whole list, and the server applies it to the list as it stands now. engine/patch.js is
+// the same code on both ends.
+let patchLib = null;
+const patchReady = import('/engine/patch.js').then((m) => { patchLib = m; return m; });
+
+// Fold a copy from the server in under whatever this browser hasn't sent yet: start from
+// the server's list, re-apply this browser's own changes on top. Returns whether anything
+// is still left to send.
+function reconcile(serverState) {
+  const fresh = cloneState({
+    days: serverState.days || {}, backlog: serverState.backlog || [],
+    ideas: serverState.ideas || serverState.likes || [], quotes: serverState.quotes || [],
+    manifesto: serverState.manifesto || [], checkins: serverState.checkins || {},
+  });
+  const mine = synced ? patchLib.diffState(synced, snapshot()) : null;
+  const next = cloneState(fresh);
+  if (mine && !patchLib.isEmptyPatch(mine)) patchLib.applyPatch(next, mine);
+  applyState(next);
+  synced = fresh;
+  const left = !patchLib.isEmptyPatch(patchLib.diffState(synced, snapshot()));
+  writeCache(left);
+  return left;
+}
 let saveState = 'saved';
 let pushTimer = null;
 let pushFailed = false;
@@ -3979,20 +4010,32 @@ async function pushState() {
   if (!serverLoaded) { pushTimer = setTimeout(pushState, 1000); setSaveStatus('offline'); return; }
   const key = getToken();
   if (!key) { setSaveStatus('offline'); showAuthGate(''); return; }
+  if (pushInFlight) { pushTimer = setTimeout(pushState, 400); return; }
+  await patchReady;
+  const patch = synced ? patchLib.diffState(synced, snapshot()) : null;
+  if (synced && patchLib.isEmptyPatch(patch)) { pushFailed = false; writeCache(false); setSaveStatus('saved'); return; }
   pushInFlight = true;
   try {
     const res = await fetch(syncUrl(), {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
-      body: JSON.stringify({ days: daysMap, backlog, ideas, quotes, manifesto, checkins })
+      // No server copy to work against yet (a brand new list): the server only ever adds
+      // from a whole copy, so this can't overwrite anything either.
+      body: JSON.stringify(synced ? { patch } : snapshot())
     });
     if (res.status === 401) { clearToken(); pushFailed = true; setSaveStatus('error'); showAuthGate('that session has expired, sign in again.', true); return; }
     if (!res.ok) throw new Error('HTTP ' + res.status);
+    const out = await res.json().catch(() => ({}));
     pushFailed = false;
-    // The server has it now, so the cache is no longer ahead, unless something was
-    // typed while this request was in the air, which leaves its own push queued.
-    if (!pushTimer) writeCache(false);
-    setSaveStatus('saved');
+    if (out && out.state) {
+      // The answer is the list as it now stands, everyone's changes included. Anything
+      // typed while the save was in the air stays on top of it and goes next.
+      const before = JSON.stringify(snapshot());
+      const left = reconcile(out.state);
+      if (JSON.stringify(snapshot()) !== before && !document.body.classList.contains('dragging-item')) renderAll();
+      if (left && !pushTimer) pushTimer = setTimeout(pushState, 300);
+    } else if (!pushTimer) writeCache(false);
+    setSaveStatus(pushTimer ? 'saving' : 'saved');
   } catch (e) {
     console.warn('push failed', e);
     pushFailed = true;
@@ -4047,20 +4090,23 @@ function mergeById(local, remote) {
   return out;
 }
 
-function mergeState(remote) {
+// serverWins: the server's copy of anything both know is kept, and local only adds what
+// the server has never seen. Used for caches too old to say what they changed.
+function mergeState(remote, serverWins) {
+  const m = serverWins ? (l, r) => mergeById(r, l) : mergeById;
   const days = {};
   const localDays = daysMap && typeof daysMap === 'object' ? daysMap : {};
   const remoteDays = remote && typeof remote.days === 'object' && remote.days ? remote.days : {};
   for (const date of new Set([...Object.keys(localDays), ...Object.keys(remoteDays)])) {
-    days[date] = mergeById(localDays[date], remoteDays[date]);
+    days[date] = m(localDays[date], remoteDays[date]);
   }
   return {
     days,
-    backlog: mergeById(backlog, remote && remote.backlog),
-    ideas: mergeById(ideas, remote && (remote.ideas || remote.likes)),
-    quotes: mergeById(quotes, remote && remote.quotes),
-    manifesto: mergeById(manifesto, remote && remote.manifesto),
-    checkins: { ...((remote && remote.checkins) || {}), ...checkins },
+    backlog: m(backlog, remote && remote.backlog),
+    ideas: m(ideas, remote && (remote.ideas || remote.likes)),
+    quotes: m(quotes, remote && remote.quotes),
+    manifesto: m(manifesto, remote && remote.manifesto),
+    checkins: serverWins ? { ...checkins, ...((remote && remote.checkins) || {}) } : { ...((remote && remote.checkins) || {}), ...checkins },
   };
 }
 
@@ -4069,8 +4115,10 @@ async function loadAll() {
   // here, and each one is a different list. Hold saves until this load says what's
   // stored, the same as on a cold start.
   serverLoaded = false;
-  // Show cached data immediately if we have it.
+  // Show cached data immediately if we have it. Its `synced` is the server copy it was
+  // last based on, so the difference between the two is exactly what it never sent.
   const cached = readCache();
+  synced = cached && cached.synced ? cached.synced : null;
   if (cached) { applyState(cached); renderAll(); }
 
   const key = getToken();
@@ -4084,14 +4132,13 @@ async function loadAll() {
     return;
   }
 
-  const editsAtStart = localEdits;
   try {
     const res = await fetch(syncUrl(), { headers: { 'Authorization': 'Bearer ' + key } });
     if (res.status === 401) {
       clearToken();
       account = null;
       writeAccount(null);
-      daysMap = {}; backlog = []; ideas = []; quotes = []; manifesto = []; checkins = {};
+      daysMap = {}; backlog = []; ideas = []; quotes = []; manifesto = []; checkins = {}; synced = null;
       setSaveStatus('error');
       renderAll();
       renderAccount();
@@ -4114,34 +4161,32 @@ async function loadAll() {
     applyAccount(state.account);
 
     const serverEmpty = !state || ((!state.days || Object.keys(state.days).length === 0) && (!state.backlog || state.backlog.length === 0));
+    await patchReady;
     // Reconciled: saves may go out from here, including the ones below.
     serverLoaded = true;
-    if (cached && cached.dirty) {
-      // Last session ended before its save landed, and a phone closing the tab is enough.
-      // The cache is the newer copy, so merge the server into it and send the result
-      // rather than letting the older copy overwrite the work.
-      applyState(mergeState(state));
+    if (!synced && cached && cached.dirty) {
+      // A cache from before saves were changes, holding something it never sent. All we
+      // can safely take from it is what the server doesn't have at all.
+      applyState(mergeState(state, true));
+      synced = cloneState(state);
       writeCache(true);
       pushState();
     } else if (serverEmpty && !cached) {
       // First run ever: seed and push.
+      synced = null;
       seedDays();
       backlog = seedBacklog();
       writeCache(true);
       pushState();
-    } else if (serverEmpty && cached) {
-      // Server blank but we have local data: keep local, push it up.
-      pushState();
-    } else if (localEdits !== editsAtStart) {
-      // Something was ticked or typed while this request was in the air. The stored copy
-      // is the older one by that much, so fold it in rather than letting it land on top.
-      applyState(mergeState(state));
-      writeCache(true);
-      pushState();
     } else {
-      applyState(state);
-      writeCache(false);
-      setSaveStatus('saved');
+      // The stored list, with only this browser's own unsent changes put back on top.
+      // A clean cache with no record of its server copy is just an older server copy.
+      if (!synced && cached && !cached.dirty) synced = cloneState({ days: cached.days || {}, backlog: cached.backlog || [], ideas: cached.ideas || [], quotes: cached.quotes || [], manifesto: cached.manifesto || [], checkins: cached.checkins || {} });
+      // Nothing stored in this browser at all: the screen started empty, so the base is
+      // empty too, and the only changes are whatever was typed while the load was out.
+      // (Basing it on the server's copy would read the blank screen as everything deleted.)
+      if (!synced && !cached) synced = { days: {}, backlog: [], ideas: [], quotes: [], manifesto: [], checkins: {} };
+      if (reconcile(state)) pushState(); else setSaveStatus('saved');
     }
     renderAll();
   } catch (e) {
@@ -4168,17 +4213,21 @@ async function refreshFromServer() {
   // The first load is what decides between the cache and the stored list; until it has,
   // a plain pull would apply one over the other without looking.
   if (!serverLoaded) return;
-  if (pushTimer || pushInFlight) return;
+  if (pushInFlight) return;
   if (pushFailed) { pushState(); return; }
-  const editsAtStart = localEdits;
   try {
+    await patchReady;
     const res = await fetch(syncUrl(), { headers: { 'Authorization': 'Bearer ' + key } });
     if (!res.ok) return;
     const state = await res.json();
-    // Something was typed while that request was in the air, so keep the local copy.
-    if (localEdits !== editsAtStart || pushTimer || pushInFlight) return;
+    if (pushInFlight || document.body.classList.contains('dragging-item')) return;
     applyAccount(state.account);
-    if (applyState(state)) { writeCache(false); renderAll(); if (saveState !== 'saving') setSaveStatus('saved'); }
+    // Whatever the other device did, with anything typed here since put back on top.
+    const before = JSON.stringify(snapshot());
+    const left = reconcile(state);
+    if (JSON.stringify(snapshot()) !== before) renderAll();
+    if (left && !pushTimer) pushTimer = setTimeout(pushState, 300);
+    else if (!left && saveState !== 'saving') setSaveStatus('saved');
   } catch (e) {}
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshFromServer(); });
@@ -5992,6 +6041,9 @@ function carriedDaysOf(item) {
 
 function rollOver() {
   if (viewingShared()) return false;
+  // Not until the server has said what's stored: rolling a days-old copy forward would
+  // count as edits to tasks that may long since be done.
+  if (!serverLoaded) return false;
   const today = todayStr();
   ensureDay(today);
   const onToday = new Set(daysMap[today].map(i => i.id));

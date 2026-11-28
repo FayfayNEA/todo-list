@@ -4,6 +4,7 @@ import {
 } from './_lib.js';
 import { notionReady, syncMarked, pullFromNotion } from './_notion.js';
 import { linearReady, pullFromLinear, pushDoneToLinear } from './_linear.js';
+import { applyPatch, isEmptyPatch } from '../engine/patch.js';
 
 // GET  /api/sync[?uid=]  -> drains the agent inbox into the day map, returns the whole state
 // PUT  /api/sync[?uid=]  -> replaces stored state with the posted { days, backlog, ideas, quotes, manifesto, checkins }
@@ -28,6 +29,25 @@ const isMap = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 function storedCheckins(state) {
   return isMap(state && state.checkins) ? state.checkins : {};
 }
+// Turn a whole posted copy into "add only what's missing".
+function wholeCopyAsAdditions(current, body) {
+  const patch = { lists: {}, checkins: { set: {}, del: [] } };
+  const addMissing = (key, have, sent) => {
+    if (!Array.isArray(sent)) return;
+    const known = new Set((have || []).map((i) => i && i.id));
+    for (const id of Object.keys(current.gone || {})) known.add(id);
+    const up = sent.filter((i) => i && i.id != null && !known.has(i.id)).map((i) => ({ id: i.id, item: i }));
+    if (up.length) patch.lists[key] = { up, del: [] };
+  };
+  for (const k of ['backlog', 'ideas', 'quotes', 'manifesto']) addMissing(k, current[k], body[k]);
+  const days = body.days && typeof body.days === 'object' ? body.days : {};
+  for (const d of Object.keys(days)) addMissing('days/' + d, current.days[d], days[d]);
+  if (isMap(body.checkins)) {
+    for (const [d, v] of Object.entries(body.checkins)) if (!(d in current.checkins)) patch.checkins.set[d] = v;
+  }
+  return patch;
+}
+
 export default async function handler(req, res) {
   const auth = authorize(req);
   if (!auth) {
@@ -140,18 +160,32 @@ export default async function handler(req, res) {
       }
 
       const body = await readBody(req);
-      const days = body && typeof body.days === 'object' && body.days ? body.days : {};
-      const backlog = Array.isArray(body && body.backlog) ? body.backlog : [];
-      // A client running older JS omits the key entirely; keep what's stored rather
-      // than letting a stale tab wipe the list.
-      const needStored = !Array.isArray(body && body.ideas) || !Array.isArray(body && body.quotes)
-        || !Array.isArray(body && body.manifesto) || !isMap(body && body.checkins);
-      const stored = needStored ? await getState(uid) : null;
-      const ideas = Array.isArray(body && body.ideas) ? body.ideas : storedIdeas(stored);
-      const quotes = Array.isArray(body && body.quotes) ? body.quotes : storedQuotes(stored);
-      const manifesto = Array.isArray(body && body.manifesto) ? body.manifesto : storedManifesto(stored);
-      const checkins = isMap(body && body.checkins) ? body.checkins : storedCheckins(stored);
-      await putState(uid, { days, backlog, ideas, quotes, manifesto, checkins });
+      // A save is a list of changes, applied to the list as it stands now, so a device
+      // holding an old copy can't put the old copy back. See engine/patch.js.
+      const stored = await getState(uid);
+      const current = {
+        days: (stored && typeof stored.days === 'object' && stored.days) || {},
+        backlog: (stored && stored.backlog) || [],
+        ideas: storedIdeas(stored),
+        quotes: storedQuotes(stored),
+        manifesto: storedManifesto(stored),
+        checkins: storedCheckins(stored),
+        gone: (stored && isMap(stored.gone)) ? stored.gone : {},
+      };
+      if (body && body.patch) {
+        if (!isEmptyPatch(body.patch)) applyPatch(current, body.patch, { track: true, now: Date.now() });
+      } else {
+        // A page from before saves were changes sends its whole copy. It may be days old,
+        // so it only adds what it has that isn't stored; it never replaces or removes
+        // anything. Its tab reloads itself onto the new page shortly after.
+        applyPatch(current, wholeCopyAsAdditions(current, body || {}));
+      }
+      // What was deleted is remembered for two months, which is longer than any device
+      // sits on an old copy; a list of ids, so it stays small.
+      const cutoff = Date.now() - 60 * 86400000;
+      for (const [id, t] of Object.entries(current.gone)) if (t !== 1 && t < cutoff) delete current.gone[id];
+      await putState(uid, current);
+      const { days, backlog } = current;
       // Starred work tasks go on to Notion. The save has already happened by this point
       // and nothing here is allowed to undo it: a Notion outage shows up as a line in
       // the response, never as a list that failed to save.
@@ -175,7 +209,10 @@ export default async function handler(req, res) {
           linear = { configured: true, failed: 1, errors: [String((e && e.message) || e)] };
         }
       }
-      res.status(200).json({ ok: true, ...(notion ? { notion } : {}), ...(linear ? { linear } : {}) });
+      // The list as it now stands, so the device that saved can show what everyone else
+      // did in the meantime without asking again.
+      const { gone, ...shown } = current;
+      res.status(200).json({ ok: true, state: shown, ...(notion ? { notion } : {}), ...(linear ? { linear } : {}) });
       return;
     }
 
