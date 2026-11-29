@@ -4556,7 +4556,8 @@ function buildAssignBox(item) {
     who.appendChild(none);
   }
   const on = new Set(item.assignees || []);
-  group.forEach(p => {
+  // You can be on your own task too; "self" stands for whoever owns this board.
+  [{ uid: 'self', name: 'me' }, ...group].forEach(p => {
     const b = document.createElement('button');
     b.textContent = p.name;
     if (on.has(p.uid)) b.classList.add('on');
@@ -4574,6 +4575,7 @@ function buildAssignBox(item) {
 }
 
 function nameForUid(uid) {
+  if (uid === 'self') return 'me';
   const p = groupPeople().find(x => x.uid === uid);
   return p ? p.name : 'someone';
 }
