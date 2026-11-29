@@ -7589,7 +7589,9 @@ function renderExtraPins() {
     });
     attachPinResize(pin, () => p.w || 100, (w) => { p.w = w; saveExtraPins(); });
 
-    board.appendChild(pin);
+    // Before the first sticker, so a redraw (adding or removing a photo) keeps every
+    // polaroid behind the stickers the way the page first draws them.
+    board.insertBefore(pin, board.querySelector('.sticker'));
     const settle = () => placeFromRef(pin, p.dx, p.top);
     settle();
     if (!img.complete) img.addEventListener('load', settle, { once: true });
