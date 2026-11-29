@@ -111,7 +111,7 @@ export default async function handler(req, res) {
             out.push({
               owner: uid, ownerName: nameOf(profiles, uid), id: t.id, text: String(t.text || ''),
               done: !!t.done, deadline: /^\d{4}-\d{2}-\d{2}$/.test(String(t.deadline || '')) ? t.deadline : null,
-              with: t.assignees.filter((u) => u !== me).map((u) => nameOf(profiles, u)),
+              with: t.assignees.map((u) => (u === 'self' ? uid : u)).filter((u) => u !== me).map((u) => nameOf(profiles, u)),
             });
           }
         }
